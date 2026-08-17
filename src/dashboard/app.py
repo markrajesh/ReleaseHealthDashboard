@@ -1,8 +1,8 @@
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
-import pymupdf
 import streamlit as st
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -10,28 +10,23 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.db.database import (
+    create_release_snapshot,
     get_release_by_id,
+    get_release_snapshot_by_date,
     init_db,
     insert_release,
+    list_release_snapshots,
     list_releases,
     update_release,
 )
+from src.ingestion.pdf_ingestion import PDFIngestionService
 from src.services.health import compute_health_score, health_status
 
+pdf_ingestion = PDFIngestionService(storage_dir=Path(PROJECT_ROOT) / "data" / "raw")
 
-def extract_pdf_text(uploaded_file) -> str:
-    if uploaded_file is None:
-        return ""
 
-    try:
-        pdf_bytes = uploaded_file.getvalue()
-        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-        pages = [page.get_text() for page in document]
-        document.close()
-        text = "\n\n".join(page for page in pages if page.strip())
-        return text.strip()
-    except Exception:
-        return ""
+def extract_pdf_text(uploaded_file):
+    return pdf_ingestion.extract_text(uploaded_file)
 
 st.set_page_config(page_title="Release Health Dashboard", layout="wide")
 
@@ -57,6 +52,20 @@ with st.sidebar:
     else:
         selected_release_id = None
         st.info("No releases saved yet.")
+
+    snapshot_options = ["Latest"]
+    selected_snapshot_date = "Latest"
+    if selected_release_id is not None:
+        snapshots = list_release_snapshots(selected_release_id)
+        if snapshots:
+            snapshot_dates = sorted({snapshot["snapshot_date"] for snapshot in snapshots}, reverse=True)
+            snapshot_options = ["Latest", *snapshot_dates]
+            selected_snapshot_date = st.selectbox(
+                "Snapshot date",
+                options=snapshot_options,
+                index=0,
+                key=f"snapshot_date_{selected_release_id}",
+            )
 
     st.markdown("---")
     st.header("Add Release")
@@ -91,15 +100,35 @@ with st.sidebar:
         if submitted:
             pdf_file_name = ""
             if uploaded_pdf is not None:
-                raw_dir = Path(PROJECT_ROOT) / "data" / "raw"
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                safe_name = uploaded_pdf.name.replace(" ", "_")
-                target_path = raw_dir / safe_name
-                with open(target_path, "wb") as file_handle:
-                    file_handle.write(uploaded_pdf.getvalue())
-                pdf_file_name = safe_name
+                pdf_file_name = pdf_ingestion.save_pdf(uploaded_pdf)
 
-            insert_release(
+            release_id = insert_release(
+                release_name=release_name,
+                environment=environment,
+                status=status,
+                owner=owner,
+                notes=notes,
+                ticket_count=int(ticket_count),
+                critical_ticket_count=int(critical_ticket_count),
+                log_issue_count=int(log_issue_count),
+                high_severity_log_count=int(high_severity_log_count),
+                failed_db_scripts=int(failed_db_scripts),
+                impacted_components=int(impacted_components),
+                release_summary=release_summary,
+                pdf_file_name=pdf_file_name,
+            )
+            snapshot_health = compute_health_score(
+                ticket_count=int(ticket_count),
+                critical_ticket_count=int(critical_ticket_count),
+                log_issue_count=int(log_issue_count),
+                high_severity_log_count=int(high_severity_log_count),
+                failed_db_scripts=int(failed_db_scripts),
+                impacted_components=int(impacted_components),
+            )
+            create_release_snapshot(
+                release_id=release_id,
+                captured_at=datetime.utcnow().isoformat(),
+                health_score=snapshot_health,
                 release_name=release_name,
                 environment=environment,
                 status=status,
@@ -118,15 +147,19 @@ with st.sidebar:
             st.rerun()
 
 selected_release = get_release_by_id(selected_release_id) if selected_release_id is not None else None
+snapshot_record = None
+if selected_release_id is not None and selected_snapshot_date != "Latest":
+    snapshot_record = get_release_snapshot_by_date(selected_release_id, selected_snapshot_date)
 
 if selected_release:
+    display_release = snapshot_record if snapshot_record is not None else selected_release
     score = compute_health_score(
-        ticket_count=selected_release.get("ticket_count", 0),
-        critical_ticket_count=selected_release.get("critical_ticket_count", 0),
-        log_issue_count=selected_release.get("log_issue_count", 0),
-        high_severity_log_count=selected_release.get("high_severity_log_count", 0),
-        failed_db_scripts=selected_release.get("failed_db_scripts", 0),
-        impacted_components=selected_release.get("impacted_components", 0),
+        ticket_count=display_release.get("ticket_count", 0),
+        critical_ticket_count=display_release.get("critical_ticket_count", 0),
+        log_issue_count=display_release.get("log_issue_count", 0),
+        high_severity_log_count=display_release.get("high_severity_log_count", 0),
+        failed_db_scripts=display_release.get("failed_db_scripts", 0),
+        impacted_components=display_release.get("impacted_components", 0),
     )
     overall_status = health_status(score)
 
@@ -136,23 +169,28 @@ if selected_release:
     with col2:
         st.metric("Health Score", f"{score}/100")
     with col3:
-        st.metric("Open Tickets", selected_release.get("ticket_count", 0))
+        st.metric("Open Tickets", display_release.get("ticket_count", 0))
     with col4:
-        st.metric("Impacted Components", selected_release.get("impacted_components", 0))
+        st.metric("Impacted Components", display_release.get("impacted_components", 0))
 
     st.subheader("Selected Release Summary")
-    st.write(f"Release: {selected_release['release_name']}")
-    st.write(f"Environment: {selected_release['environment']}")
-    st.write(f"Owner: {selected_release['owner']}")
-    st.write(f"Status: {selected_release['status']}")
-    st.write(f"Notes: {selected_release['notes'] or 'No notes provided'}")
+    if snapshot_record is not None:
+        st.caption(f"Snapshot captured: {snapshot_record['captured_at']} for {snapshot_record['snapshot_date']}")
+    else:
+        st.caption("Viewing latest live release data")
 
-    if selected_release.get("pdf_file_name"):
-        st.write(f"PDF file: {selected_release['pdf_file_name']}")
+    st.write(f"Release: {display_release['release_name']}")
+    st.write(f"Environment: {display_release['environment']}")
+    st.write(f"Owner: {display_release['owner']}")
+    st.write(f"Status: {display_release['status']}")
+    st.write(f"Notes: {display_release['notes'] or 'No notes provided'}")
+
+    if display_release.get("pdf_file_name"):
+        st.write(f"PDF file: {display_release['pdf_file_name']}")
 
     st.text_area(
         "Release summary from PDF / entered text",
-        value=(selected_release.get("release_summary") or "No summary available."),
+        value=(display_release.get("release_summary") or "No summary available."),
         height=200,
         disabled=True,
     )
@@ -178,17 +216,39 @@ if selected_release:
             extracted_summary = summary_text
 
             if uploaded_pdf is not None:
-                raw_dir = Path(PROJECT_ROOT) / "data" / "raw"
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                safe_name = uploaded_pdf.name.replace(" ", "_")
-                target_path = raw_dir / safe_name
-                with open(target_path, "wb") as file_handle:
-                    file_handle.write(uploaded_pdf.getvalue())
-                pdf_file_name = safe_name
+                pdf_file_name = pdf_ingestion.save_pdf(uploaded_pdf)
                 extracted_summary = extract_pdf_text(uploaded_pdf) or summary_text
 
             update_release(
                 release_id=selected_release["id"],
+                release_summary=extracted_summary,
+                pdf_file_name=pdf_file_name,
+            )
+
+            release_after_update = get_release_by_id(selected_release["id"])
+            snapshot_health = compute_health_score(
+                ticket_count=release_after_update.get("ticket_count", 0),
+                critical_ticket_count=release_after_update.get("critical_ticket_count", 0),
+                log_issue_count=release_after_update.get("log_issue_count", 0),
+                high_severity_log_count=release_after_update.get("high_severity_log_count", 0),
+                failed_db_scripts=release_after_update.get("failed_db_scripts", 0),
+                impacted_components=release_after_update.get("impacted_components", 0),
+            )
+            create_release_snapshot(
+                release_id=selected_release["id"],
+                captured_at=datetime.utcnow().isoformat(),
+                health_score=snapshot_health,
+                release_name=release_after_update.get("release_name"),
+                environment=release_after_update.get("environment"),
+                status=release_after_update.get("status"),
+                owner=release_after_update.get("owner"),
+                notes=release_after_update.get("notes"),
+                ticket_count=release_after_update.get("ticket_count", 0),
+                critical_ticket_count=release_after_update.get("critical_ticket_count", 0),
+                log_issue_count=release_after_update.get("log_issue_count", 0),
+                high_severity_log_count=release_after_update.get("high_severity_log_count", 0),
+                failed_db_scripts=release_after_update.get("failed_db_scripts", 0),
+                impacted_components=release_after_update.get("impacted_components", 0),
                 release_summary=extracted_summary,
                 pdf_file_name=pdf_file_name,
             )
